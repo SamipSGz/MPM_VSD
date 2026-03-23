@@ -92,6 +92,17 @@ def _load_sds_cfg(path: str) -> dict:
         return yaml.safe_load(f)
 
 
+def _set_global_seed(seed: int) -> None:
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+    if hasattr(torch.backends, "cudnn"):
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+
+
 # ---------------------------------------------------------------------------
 # SDSPhysicsTrainer
 # ---------------------------------------------------------------------------
@@ -130,6 +141,15 @@ class SDSPhysicsTrainer(Trainer):
         self.best_params["loss"] = float("inf")
 
         self.sds_cfg = sds_cfg
+        self.seed = int(getattr(args, "seed", 123))
+        self._deterministic_camera_sampling = bool(getattr(args, "deterministic_camera_sampling", False))
+        self._deterministic_slice_sampling = bool(getattr(args, "deterministic_slice_sampling", False))
+        self._fixed_slice_start = getattr(args, "fixed_slice_start", None)
+        self._spsa_grad_clip = getattr(args, "spsa_grad_clip", None)
+        self._spsa_grad_ema_beta = float(sds_cfg.get("spsa", {}).get("grad_ema_beta", 0.0))
+        self._spsa_grad_ema_beta = min(max(self._spsa_grad_ema_beta, 0.0), 0.999)
+        self._spsa_grad_ema = {"D": 0.0, "E": 0.0, "H": 0.0, "friction": 0.0}
+        self._random_init_enabled = bool(sds_cfg.get("random_init", False)) and not bool(getattr(args, "disable_random_init", False))
 
         # ── Friction: SPSA parameter, managed separately from Adam ───────────
         friction_cfg = sds_cfg.get("phi", {}).get("friction", {})
@@ -144,7 +164,7 @@ class SDSPhysicsTrainer(Trainer):
         # D and E are randomised by the parent Trainer when --random_init_params
         # is passed.  Here we randomise H and friction so the full φ vector
         # starts from a uniformly random point in the search space.
-        if sds_cfg.get("random_init", False):
+        if self._random_init_enabled:
             H_cfg = sds_cfg.get("phi", {}).get("H", {})
             H_rnd = float(np.random.uniform(
                 float(H_cfg.get("min", 0.8)),
@@ -293,6 +313,41 @@ class SDSPhysicsTrainer(Trainer):
         """Update friction coefficient in every MPM mesh collider."""
         for collider in self.mpm_solver.mesh_collider_params:
             collider.friction = float(val)
+
+    def _select_slice_start(self, slice_len: int) -> int:
+        max_start = max(0, (self.scene.train_frame_num - 1) - slice_len)
+        if self._fixed_slice_start is not None:
+            return int(_clamp(int(self._fixed_slice_start), 0, max_start))
+        if self._deterministic_slice_sampling and max_start > 0:
+            return self.step % (max_start + 1)
+        return random.randint(0, max_start)
+
+    def _sample_cameras(self, num_cams: int) -> List[Tuple]:
+        count = min(num_cams, len(self._cameras))
+        if count >= len(self._cameras):
+            return list(self._cameras)
+        if self._deterministic_camera_sampling:
+            start = (self.step * max(1, count)) % len(self._cameras)
+            return [self._cameras[(start + offset) % len(self._cameras)] for offset in range(count)]
+        return random.sample(self._cameras, count)
+
+    def _stabilize_gradients(self, grad_D: float, grad_E: float, grad_H: float, grad_friction: float):
+        raw = {"D": grad_D, "E": grad_E, "H": grad_H, "friction": grad_friction}
+        stabilized = dict(raw)
+
+        if self._spsa_grad_ema_beta > 0.0:
+            beta = self._spsa_grad_ema_beta
+            for key, value in raw.items():
+                self._spsa_grad_ema[key] = beta * self._spsa_grad_ema[key] + (1.0 - beta) * value
+                bias_correction = 1.0 - beta ** (self.step + 1)
+                stabilized[key] = self._spsa_grad_ema[key] / bias_correction
+
+        if self._spsa_grad_clip is not None:
+            clip = float(self._spsa_grad_clip)
+            for key, value in stabilized.items():
+                stabilized[key] = float(max(-clip, min(clip, value)))
+
+        return raw, stabilized
 
     # -----------------------------------------------------------------------
     # Full-quality rendering  (matches train_material_params.eval() pipeline)
@@ -623,11 +678,10 @@ class SDSPhysicsTrainer(Trainer):
         D = D_tens.item()
         E = E_tens.item()
         H = H_tens.item()
-        
-        # Determine randomized sliding window over the timeline
+
+        # Determine the temporal window used for the current step
         slice_len = 31
-        max_start = max(0, (self.scene.train_frame_num - 1) - slice_len)
-        step_slice_start = random.randint(0, max_start)
+        step_slice_start = self._select_slice_start(slice_len)
         
         if use_adjoint:
             D_tens.requires_grad_(True)
@@ -638,9 +692,9 @@ class SDSPhysicsTrainer(Trainer):
             
             # Setup generator
             num_cams = getattr(self.args, "num_cams", 1)
-            sampled_cams_info = random.sample(self._cameras, min(num_cams, len(self._cameras)))
+            sampled_cams_info = self._sample_cameras(num_cams)
             
-            _step_seed = self.step * 10_000 + 42
+            _step_seed = self.seed + self.step * 10_000 + 42
             _sds_generator = torch.Generator(device="cuda")
             _sds_generator.manual_seed(_step_seed)
             
@@ -669,10 +723,15 @@ class SDSPhysicsTrainer(Trainer):
             loss_tensor.backward()
             
             # Extrapolate analytical gradients into classical buffer slots for step logs
-            grad_D = D_tens.grad.item() if D_tens.grad is not None else 0.0
-            grad_E = E_tens.grad.item() if E_tens.grad is not None else 0.0
-            grad_H = H_tens.grad.item() if H_tens.grad is not None else 0.0
-            grad_friction = 0.0 # BPTT logic doesn't cover mesh friction trivially right now
+            raw_grad_D = D_tens.grad.item() if D_tens.grad is not None else 0.0
+            raw_grad_E = E_tens.grad.item() if E_tens.grad is not None else 0.0
+            raw_grad_H = H_tens.grad.item() if H_tens.grad is not None else 0.0
+            raw_grad_friction = 0.0 # BPTT logic doesn't cover mesh friction trivially right now
+            _, stabilized_grads = self._stabilize_gradients(raw_grad_D, raw_grad_E, raw_grad_H, raw_grad_friction)
+            grad_D = stabilized_grads["D"]
+            grad_E = stabilized_grads["E"]
+            grad_H = stabilized_grads["H"]
+            grad_friction = stabilized_grads["friction"]
             base_loss = loss_tensor.item()
             sds_losses = [base_loss]
             sim_times = [sim_dt]
@@ -734,7 +793,7 @@ class SDSPhysicsTrainer(Trainer):
 
             # ── Random cameras for this step ──────────────────────────────────
             num_cams = getattr(self.args, "num_cams", 1)
-            sampled_cams_info = random.sample(self._cameras, min(num_cams, len(self._cameras)))
+            sampled_cams_info = self._sample_cameras(num_cams)
             camera_idx = sampled_cams_info[0][1] # Use first camera for logging
 
             # ── Fixed generator for this step ─────────────────────────────────
@@ -742,7 +801,7 @@ class SDSPhysicsTrainer(Trainer):
             # same timestep t and the same noise ε.  The only source of
             # loss difference is then the parameter perturbation itself,
             # making finite-difference gradients meaningful.
-            _step_seed = self.step * 10_000 + 42
+            _step_seed = self.seed + self.step * 10_000 + 42
             _sds_generator = torch.Generator(device="cuda")
 
             param_ranges  = self.param_ranges
@@ -804,10 +863,15 @@ class SDSPhysicsTrainer(Trainer):
 
             # ── SPSA finite-difference gradients (one-sided) ──────────────────
             base_loss     = sds_losses[0]
-            grad_D        = (sds_losses[1] - base_loss) / dD
-            grad_E        = (sds_losses[2] - base_loss) / dE
-            grad_H        = (sds_losses[3] - base_loss) / dH
-            grad_friction = (sds_losses[4] - base_loss) / df
+            raw_grad_D        = (sds_losses[1] - base_loss) / dD
+            raw_grad_E        = (sds_losses[2] - base_loss) / dE
+            raw_grad_H        = (sds_losses[3] - base_loss) / dH
+            raw_grad_friction = (sds_losses[4] - base_loss) / df
+            _, stabilized_grads = self._stabilize_gradients(raw_grad_D, raw_grad_E, raw_grad_H, raw_grad_friction)
+            grad_D = stabilized_grads["D"]
+            grad_E = stabilized_grads["E"]
+            grad_H = stabilized_grads["H"]
+            grad_friction = stabilized_grads["friction"]
 
             # ── Update D, E, H via Adam ───────────────────────────────────────
             self.optimizer.zero_grad()
@@ -1084,6 +1148,12 @@ def parse_args():
     parser.add_argument("--use_consistency_reg", action="store_true", default=False, help="Add temporal consistency loss to physics trajectory.")
     parser.add_argument("--consistency_weight", type=float, default=0.1, help="Weight multiplier for frame consistency regularization.")
     parser.add_argument("--num_noise_samples", type=int, default=1, help="Number of random noise samples injected for computing expected SDS score.")
+    parser.add_argument("--seed", type=int, default=123, help="Global seed for reproducible SPSA sampling.")
+    parser.add_argument("--fixed_slice_start", type=int, default=None, help="Use a fixed temporal window start instead of random slice sampling.")
+    parser.add_argument("--deterministic_camera_sampling", action="store_true", default=False, help="Cycle through cameras deterministically instead of random sampling.")
+    parser.add_argument("--deterministic_slice_sampling", action="store_true", default=False, help="Cycle through temporal windows deterministically when fixed_slice_start is not set.")
+    parser.add_argument("--spsa_grad_clip", type=float, default=None, help="Clip stabilized SPSA gradients to [-clip, clip] before optimizer updates.")
+    parser.add_argument("--disable_random_init", action="store_true", default=False, help="Disable YAML-driven random initialization for H and friction.")
 
     raw = parser.parse_args(sys.argv[1:])
     env_rank = int(os.environ.get("LOCAL_RANK", -1))
@@ -1096,7 +1166,8 @@ def parse_args():
         raw.wan_ckpt_dir, raw.wan_repo_root, raw.sds_cfg,
         raw.min_friction, raw.max_friction, raw.resume_ckpt,
         raw.num_cams, raw.timestep_bias, raw.save_every, raw.video_every, raw.delta_percent, raw.use_mask, raw.use_adjoint,
-        raw.use_consistency_reg, raw.consistency_weight, raw.num_noise_samples,
+        raw.use_consistency_reg, raw.consistency_weight, raw.num_noise_samples, raw.seed, raw.fixed_slice_start,
+        raw.deterministic_camera_sampling, raw.deterministic_slice_sampling, raw.spsa_grad_clip, raw.disable_random_init,
     )
 
 
@@ -1111,7 +1182,8 @@ if __name__ == "__main__":
         wan_ckpt_dir, wan_repo_root, sds_cfg_path,
         min_friction, max_friction, resume_ckpt,
         num_cams, timestep_bias, save_every, video_every, delta_percent, use_mask, use_adjoint,
-        use_consistency_reg, consistency_weight, num_noise_samples,
+        use_consistency_reg, consistency_weight, num_noise_samples, seed, fixed_slice_start,
+        deterministic_camera_sampling, deterministic_slice_sampling, spsa_grad_clip, disable_random_init,
     ) = parse_args()
     
     args.num_cams = num_cams
@@ -1124,6 +1196,14 @@ if __name__ == "__main__":
     args.use_consistency_reg = use_consistency_reg
     args.consistency_weight = consistency_weight
     args.num_noise_samples = num_noise_samples
+    args.seed = seed
+    args.fixed_slice_start = fixed_slice_start
+    args.deterministic_camera_sampling = deterministic_camera_sampling
+    args.deterministic_slice_sampling = deterministic_slice_sampling
+    args.spsa_grad_clip = spsa_grad_clip
+    args.disable_random_init = disable_random_init
+
+    _set_global_seed(args.seed)
 
     sds_cfg = _load_sds_cfg(sds_cfg_path)
 
